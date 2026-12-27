@@ -480,12 +480,60 @@ async def email_worker(context: ContextTypes.DEFAULT_TYPE):
 # =========================================================
 # 🔄 RETARGET WORKER
 # =========================================================
+RETARGET_MAX_SCORE = 3.8
+
+async def fetch_live_play_data(target_data):
+    """Play Store থেকে তখনকার live rating/review তথ্য নেয়। ব্যর্থ হলে None।"""
+    app_id = target_data.get('app_id', '')
+    if not app_id or app_id == 'N/A':
+        return None
+    try:
+        info = await asyncio.to_thread(play_app, app_id, lang='en', country='us')
+    except Exception as e:
+        logger.error(f"Live Play Store check failed for {app_id}: {e}")
+        return None
+    if not info or info.get('score') is None:
+        return None
+    try:
+        score = float(info.get('score'))
+    except:
+        return None
+
+    updated = dict(target_data)
+    updated['score'] = score
+    if info.get('ratings') is not None:
+        try: updated['total_ratings'] = int(info.get('ratings'))
+        except: pass
+    if info.get('reviews') is not None:
+        try: updated['total_reviews'] = int(info.get('reviews'))
+        except: pass
+    histogram = info.get('histogram') or []
+    if len(histogram) >= 5:
+        for i in range(5):
+            try: updated[f'ratings_{i + 1}'] = int(histogram[i] or 0)
+            except: pass
+    if info.get('installs'):
+        updated['installs'] = str(info.get('installs'))
+    if info.get('icon'):
+        updated['icon'] = info.get('icon')
+    updated['live_checked_at'] = now_bd().isoformat()
+    return updated
+
+def live_fields(data):
+    keys = ('score', 'total_ratings', 'total_reviews', 'ratings_1', 'ratings_2',
+            'ratings_3', 'ratings_4', 'ratings_5', 'installs', 'icon', 'live_checked_at')
+    return {k: data[k] for k in keys if k in data}
+
 async def retarget_worker(context: ContextTypes.DEFAULT_TYPE):
     global IS_RETARGETING, RETARGET_CAMPAIGN_ID
     chat_id = context.job.chat_id
+    mode = getattr(context.job, 'data', None) or 'main'
+    skipped_mode = (mode == 'skipped')
     history_app = get_history_db()
-    is_first = True 
-    
+    is_first = True
+    sent_run = 0
+    skipped_run = 0
+
     if not history_app:
         await context.bot.send_message(chat_id, "⚠️ ২য় ফায়ারবেস কানেক্ট নেই!")
         IS_RETARGETING = False
@@ -502,17 +550,84 @@ async def retarget_worker(context: ContextTypes.DEFAULT_TYPE):
         IS_RETARGETING = False
         return
 
-    await context.bot.send_message(chat_id, "♻️ **রি-মার্কেটিং শুরু!**")
+    if not get_all_urls():
+        await context.bot.send_message(chat_id, "⚠️ **কোনো GAS URL সেট নেই!**\n\n'➕ Add New URL' চাপুন।", parse_mode='Markdown')
+        IS_RETARGETING = False
+        return
+
+    if skipped_mode:
+        await context.bot.send_message(chat_id, "⏭️ **স্কিপ করা লিডে রি-মার্কেটিং শুরু!**", parse_mode='Markdown')
+    else:
+        await context.bot.send_message(chat_id, "♻️ **রি-মার্কেটিং শুরু!**", parse_mode='Markdown')
 
     while IS_RETARGETING:
         all_history = history_ref.get()
         if not all_history:
             await context.bot.send_message(chat_id, "⚠️ হিস্ট্রি ডাটাবেজ খালি!")
             break
-        
-        target_key = next((k for k, v in all_history.items() if v.get('retarget_status') != 'sent' and v.get('status') != 'dead'), None)
+
+        def is_target(v):
+            if not isinstance(v, dict):
+                return False
+            if v.get('status') == 'dead':
+                return False
+            if v.get('retarget_checked_campaign') == RETARGET_CAMPAIGN_ID:
+                return False
+            if skipped_mode:
+                return v.get('retarget_status') == 'skipped'
+            return v.get('retarget_status') in (None, 'pending')
+
+        target_key = next((k for k, v in all_history.items() if is_target(v)), None)
+
         if not target_key:
-            await context.bot.send_message(chat_id, "🏁 সব পেন্ডিং রি-মার্কেটিং শেষ!")
+            if skipped_mode:
+                remaining = [k for k, v in all_history.items()
+                             if isinstance(v, dict) and v.get('status') != 'dead'
+                             and v.get('retarget_status') == 'skipped']
+                if remaining:
+                    await context.bot.send_message(
+                        chat_id,
+                        f"🏁 **স্কিপ করা লিডের রি-মার্কেটিং আপাতত শেষ।**\n"
+                        f"• পাঠানো: **{sent_run}**\n"
+                        f"• Live তথ্য পাওয়া যায়নি: **{len(remaining)}** (আলাদাই আছে, আবার শুরু করলে আবার চেক হবে)",
+                        parse_mode='Markdown'
+                    )
+                else:
+                    for k, v in all_history.items():
+                        if isinstance(v, dict) and v.get('retarget_status') == 'skipped_sent':
+                            history_ref.child(k).update({'retarget_status': 'skipped'})
+                    await context.bot.send_message(
+                        chat_id,
+                        f"🏁 **স্কিপ করা লিডের রি-মার্কেটিং শেষ!**\n"
+                        f"• পাঠানো: **{sent_run}**\n"
+                        f"⏭️ এগুলো আবার আলাদা অপশনেই রি-মার্কেটিংয়ের জন্য প্রস্তুত।",
+                        parse_mode='Markdown'
+                    )
+            else:
+                remaining = [k for k, v in all_history.items()
+                             if isinstance(v, dict) and v.get('status') != 'dead'
+                             and v.get('retarget_status') in (None, 'pending')]
+                if remaining:
+                    await context.bot.send_message(
+                        chat_id,
+                        f"🏁 **রি-মার্কেটিং আপাতত শেষ।**\n"
+                        f"• পাঠানো: **{sent_run}**\n"
+                        f"• Rating বেড়ে যাওয়ায় আলাদা রাখা: **{skipped_run}**\n"
+                        f"• Live তথ্য পাওয়া যায়নি: **{len(remaining)}** (pending আছে, আবার শুরু করলে আবার চেক হবে)",
+                        parse_mode='Markdown'
+                    )
+                else:
+                    for k, v in all_history.items():
+                        if isinstance(v, dict) and v.get('retarget_status') == 'sent':
+                            history_ref.child(k).update({'retarget_status': 'pending'})
+                    await context.bot.send_message(
+                        chat_id,
+                        f"🏁 **সব পেন্ডিং রি-মার্কেটিং শেষ!**\n"
+                        f"• পাঠানো: **{sent_run}**\n"
+                        f"• Rating বেড়ে যাওয়ায় আলাদা রাখা: **{skipped_run}**\n"
+                        f"♻️ পাঠানোগুলো আবার রি-মার্কেটিংয়ের জন্য প্রস্তুত।",
+                        parse_mode='Markdown'
+                    )
             break
 
         target_data = all_history[target_key]
@@ -520,35 +635,120 @@ async def retarget_worker(context: ContextTypes.DEFAULT_TYPE):
 
         is_valid, reject_reason = await verify_email_domain(target_email)
         if not is_valid:
-            app_name = target_data.get('app_name', 'Unknown App')
             await notify_owner(context, f"🚫 রি-মার্কেটিং ডেড: `{target_email}`\n{reject_reason}")
             history_ref.child(target_key).update({'retarget_campaign': RETARGET_CAMPAIGN_ID, 'status': 'dead'})
             await asyncio.sleep(2)
             continue
 
-        final_sub, final_body = await rewrite_email_with_ai(config.get('subject'), config.get('body'), target_data, context)
-        res = await call_gas_api({"action": "sendEmail", "to": target_email, "subject": final_sub, "body": final_body}, context)
-        
-        if is_first:
-            status = "সফল" if res.get("status") == "success" else "ব্যর্থ"
-            await context.bot.send_message(chat_id, f"🚀 রি-মার্কেটিং প্রথম এটেম্পট ({status})")
-            is_first = False
-
-        if res.get("status") == "success":
+        # পাঠানোর আগে Play Store-এর live তথ্য নেওয়া হয়, পুরনো তথ্য দিয়ে পাঠানো হয় না
+        live_data = await fetch_live_play_data(target_data)
+        if live_data is None:
             history_ref.child(target_key).update({
-                'retarget_campaign': RETARGET_CAMPAIGN_ID,
-                'retarget_status': 'sent',
-                'retarget_count': target_data.get('retarget_count', 0) + 1,
-                'last_retargeted_at': now_bd().isoformat()
+                'retarget_checked_campaign': RETARGET_CAMPAIGN_ID,
+                'live_checked_at': now_bd().isoformat()
             })
-            db.reference(f'bot_configs/{BOT_ID_PREFIX}/retarget_sent_count').transaction(lambda c: (c or 0) + 1)
-            await asyncio.sleep(random.randint(300, 360))
-        else:
-            IS_RETARGETING = False
-            await notify_owner(context, "🛑 GAS API Error! রি-মার্কেটিং বন্ধ।")
+            await asyncio.sleep(2)
+            continue
+
+        # Rating শর্তের বাইরে গেলে মূল রি-মার্কেটিংয়ে পাঠানো হয় না, আলাদা রাখা হয়
+        if not skipped_mode and live_data.get('score', 0) > RETARGET_MAX_SCORE:
+            upd = live_fields(live_data)
+            upd.update({
+                'retarget_status': 'skipped',
+                'retarget_skip_reason': 'rating_above_3.8',
+                'retarget_campaign': RETARGET_CAMPAIGN_ID,
+                'retarget_checked_campaign': None
+            })
+            history_ref.child(target_key).update(upd)
+            skipped_run += 1
+            await asyncio.sleep(2)
+            continue
+
+        # Normal Start-এর মতোই URL-এর সেট করা limit মেনে পাঠানো হয়
+        key, url_data = get_current_or_first_url()
+        if not key:
+            if all_limits_exhausted():
+                await context.bot.send_message(
+                    chat_id,
+                    f"🏁 **সব URL-এর লিমিট শেষ!**\n"
+                    f"• এইবার পাঠানো: **{sent_run}**\n"
+                    f"• Rating বেড়ে যাওয়ায় আলাদা রাখা: **{skipped_run}**\n"
+                    f"বাকিগুলো pending আছে। URL Reset বা নতুন URL দিয়ে আবার শুরু করলে বাকি থেকে চলবে।",
+                    parse_mode='Markdown'
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id,
+                    f"🏁 **কোনো সক্রিয় URL নেই।**\n"
+                    f"• এইবার পাঠানো: **{sent_run}**\n"
+                    f"বাকিগুলো pending আছে।",
+                    parse_mode='Markdown'
+                )
             break
 
+        url_email = url_data.get('email', 'N/A')
+        url_ref = db.reference(f'bot_configs/{BOT_ID_PREFIX}/gas_urls/{key}')
+        if url_data.get('status') != 'running':
+            url_ref.update({'status': 'running', 'started_at': now_bd().isoformat()})
+
+        final_sub, final_body = await rewrite_email_with_ai(config.get('subject'), config.get('body'), live_data, context)
+        res = await call_gas_api({"action": "sendEmail", "to": target_email, "subject": final_sub, "body": final_body}, context, url=url_data.get('url'))
+
+        if is_first:
+            status = "সফল" if res.get("status") == "success" else "ব্যর্থ"
+            await context.bot.send_message(chat_id, f"🚀 রি-মার্কেটিং প্রথম এটেম্পট ({status}) — `{url_email}`")
+            is_first = False
+
+        fresh_url = url_ref.get()
+        if fresh_url is None:
+            await asyncio.sleep(2)
+            continue
+
+        if res.get("status") == "success":
+            try:
+                retarget_count = int(target_data.get('retarget_count', 0) or 0)
+            except:
+                retarget_count = 0
+            upd = live_fields(live_data)
+            upd.update({
+                'retarget_campaign': RETARGET_CAMPAIGN_ID,
+                'retarget_status': 'skipped_sent' if skipped_mode else 'sent',
+                'retarget_skip_reason': None,
+                'retarget_checked_campaign': None,
+                'retarget_count': retarget_count + 1,
+                'last_retargeted_at': now_bd().isoformat(),
+                'sent_via_url_email': url_email
+            })
+            history_ref.child(target_key).update(upd)
+            db.reference(f'bot_configs/{BOT_ID_PREFIX}/retarget_sent_count').transaction(lambda c: (c or 0) + 1)
+
+            new_sent = (fresh_url.get('sent_count', 0) or 0) + 1
+            url_ref.update({'sent_count': new_sent, 'error_count': 0})
+            sent_run += 1
+
+            if new_sent >= fresh_url.get('limit', 0):
+                url_ref.update({'status': 'completed', 'finished_at': now_bd().isoformat()})
+                await context.bot.send_message(
+                    chat_id,
+                    f"✅ **URL শেষ!**\n📧 `{url_email}` — {new_sent}/{fresh_url.get('limit', 0)}\n➡️ পরবর্তী URL...",
+                    parse_mode='Markdown'
+                )
+
+            await asyncio.sleep(random.randint(300, 360))
+        else:
+            error_count = (fresh_url.get('error_count', 0) or 0) + 1
+            if error_count >= 3:
+                url_ref.update({'status': 'failed', 'error_count': error_count})
+                await notify_owner(context, f"⚠️ URL `{url_email}` ৩ বার ফেইল → পরবর্তী URL")
+                await context.bot.send_message(chat_id, f"⚠️ URL `{url_email}` ফেইল → পরবর্তী URL")
+                continue
+            else:
+                url_ref.update({'error_count': error_count})
+                await asyncio.sleep(60)
+                continue
+
     IS_RETARGETING = False
+
 
 # =========================================================
 # 🏠 MAIN DASHBOARD BUILDER
@@ -876,6 +1076,7 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("📊 হিস্ট্রি স্ট্যাটাস", callback_data='btn_history_stats')],
             [InlineKeyboardButton("📥 হিস্ট্রি ডাউনলোড (CSV)", callback_data='btn_history_dl')],
             [InlineKeyboardButton("♻️ রি-মার্কেটিং শুরু", callback_data='btn_start_retarget')],
+            [InlineKeyboardButton("⏭️ স্কিপ করা লিডে রি-মার্কেটিং", callback_data='btn_start_retarget_skipped')],
             [InlineKeyboardButton("🛑 রি-মার্কেটিং বন্ধ", callback_data='btn_stop_retarget')],
             [InlineKeyboardButton("🔄 রিসেট রি-মার্কেটিং মার্ক", callback_data='btn_reset_retarget')],
             [InlineKeyboardButton("🏠 Main Menu", callback_data='btn_back_main')]
@@ -893,7 +1094,8 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
             data = history_ref.get() or {}
             total = len(data)
             sent_rt = sum(1 for v in data.values() if v.get('retarget_status') == 'sent')
-            pending_rt = sum(1 for v in data.values() if v.get('retarget_status') != 'sent' and v.get('status') != 'dead')
+            pending_rt = sum(1 for v in data.values() if v.get('retarget_status') in (None, 'pending') and v.get('status') != 'dead')
+            skipped_rt = sum(1 for v in data.values() if v.get('retarget_status') in ('skipped', 'skipped_sent') and v.get('status') != 'dead')
             keyboard = [
                 [InlineKeyboardButton("🔙 History", callback_data='btn_history_menu')],
                 [InlineKeyboardButton("🏠 Main Menu", callback_data='btn_back_main')]
@@ -902,7 +1104,8 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"📊 **হিস্ট্রি স্ট্যাটাস:**\n\n"
                 f"• মোট ইমেইল: **{total}**\n"
                 f"• রি-মার্কেটিং সম্পন্ন: **{sent_rt}**\n"
-                f"• পেন্ডিং: **{pending_rt}**",
+                f"• পেন্ডিং: **{pending_rt}**\n"
+                f"• আলাদা রাখা (স্কিপ): **{skipped_rt}**",
                 reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown'
             )
         else:
@@ -932,12 +1135,16 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_document(query.message.chat_id, output, caption=f"✅ মোট: {len(data)}")
         return
     
-    if query.data == 'btn_start_retarget':
+    if query.data in ('btn_start_retarget', 'btn_start_retarget_skipped'):
         if not IS_RETARGETING:
             IS_RETARGETING = True
-            RETARGET_CAMPAIGN_ID = f"camp_{int(time.time())}" 
-            context.job_queue.run_once(retarget_worker, 1, chat_id=query.message.chat_id)
-            await query.message.reply_text("♻️ রি-মার্কেটিং স্টার্ট হচ্ছে...")
+            RETARGET_CAMPAIGN_ID = f"camp_{int(time.time())}"
+            mode = 'skipped' if query.data == 'btn_start_retarget_skipped' else 'main'
+            context.job_queue.run_once(retarget_worker, 1, chat_id=query.message.chat_id, data=mode)
+            if mode == 'skipped':
+                await query.message.reply_text("⏭️ স্কিপ করা লিডে রি-মার্কেটিং স্টার্ট হচ্ছে...")
+            else:
+                await query.message.reply_text("♻️ রি-মার্কেটিং স্টার্ট হচ্ছে...")
         else:
             await query.answer("অলরেডি চলছে!", show_alert=True)
         return
@@ -956,6 +1163,8 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 for k, v in data.items():
                     if v.get('retarget_status') == 'sent':
                         history_ref.child(k).update({'retarget_status': 'pending'})
+                    elif v.get('retarget_status') == 'skipped_sent':
+                        history_ref.child(k).update({'retarget_status': 'skipped'})
                 await query.message.reply_text("✅ রি-মার্কেটিং মার্ক রিসেট!")
             else:
                 await query.message.reply_text("⚠️ খালি।")
